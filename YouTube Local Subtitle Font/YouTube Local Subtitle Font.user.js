@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Local Subtitle Font
 // @namespace    https://github.com/Kuju29/myscp-tampermonkey
-// @version      2026.10.14
+// @version      2026.12.9
 // @description  ฟอนต์ในเครื่อง สี และเงาคำบรรยาย ปรับทิศทาง/ขนาดเงาโดยไม่หมุนข้อความ พร้อม log
 // @match        *://www.youtube.com/*
 // @icon         https://www.youtube.com/favicon.ico
@@ -17,34 +17,12 @@
 // @license      MIT
 // ==/UserScript==
 
-/*
- * v2026.10.7.3 — SHADOW direction, not text rotation.
- * Angle 0=right, 90=down, 180=left, 270=up; distance 0=center.
- * Shadow size uses a bounded set of text-shadow samples (approximate spread).
- * No transform, display, font-size, line-height, or background override.
- * Keeps the existing font key. Migrates v7.2 shadow X/Y; discards text rotation.
- * Fix: bind queryLocalFonts to the real Window, not Tampermonkey's window proxy.
- * Fix: mirror native menu cell order (including the empty icon column).
- * Diagnostics include API receiver/context and native-vs-added row geometry.
- * Replace the old script in Tampermonkey; do not enable both versions.
- *
- * desktop YouTube / Tampermonkey, one self-contained file.
- * No remote libraries, font downloads, FontData.blob(), transcript requests,
- * cookies, filesystem scanning, clipboard permission, or YouTube internal API.
- * Only chosen family/faces and style settings are saved; full font list stays in memory.
- * Local Font Access is requested only from a user-initiated menu action.
- * Documentation: https://developer.chrome.com/docs/capabilities/web-apis/local-fonts
- *                https://www.tampermonkey.net/documentation.php
- */
 (() => {
     'use strict';
 
-    const VERSION = '2026.10.7.4';
+    const VERSION = '2026.12.9';
     const PREFIX = '[YTLocalFont]';
-    // DOM-only mode supplies a userscript window/proxy. Some newer Web APIs
-    // reject that proxy as `this` (Illegal invocation), even on a normal click.
-    // unsafeWindow is the actual page Window; this grant is NOT filesystem access.
-    // No injected script strings, CSP bypass, page bridge, or extra permission prompts.
+
     const fontWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : document.defaultView;
     const apiReceiver = typeof unsafeWindow !== 'undefined' ? 'unsafeWindow' : 'document.defaultView';
     let lastEnumerationStage = 'idle';
@@ -96,7 +74,7 @@
         const entry = { time: new Date().toISOString(), ms: Math.round(performance.now() - started), level, event, details };
         logs.push(entry);
         if (logs.length > LIMIT) { logs.shift(); droppedLogs++; }
-        // Serialize now: DevTools must not show a later, mutated object instead.
+        
         console[level](`${PREFIX} ${event}`, JSON.stringify(details));
     }
     function errorData(error) {
@@ -128,18 +106,39 @@
         const button = player.querySelector('.ytp-subtitles-button');
         const ariaPressed = button?.getAttribute('aria-pressed');
         if (ariaPressed === 'true') return true;
+        if (ariaPressed === 'false') return false;
         if (button?.classList.contains('ytp-button-active')) return true;
-        for (const container of player.querySelectorAll('.ytp-caption-window-container')) {
-            if (visible(container)) return true;
-        }
-        return false;
+        return !!player.querySelector('.ytp-caption-segment');
+    }
+    function startCaptionWatch(player, state) {
+        const container = player.querySelector('.ytp-caption-window-container');
+        if (state.captionObserver && state.captionContainer === container && container?.isConnected) return;
+        stopCaptionWatch(state);
+        if (!container) return;
+        const observer = new MutationObserver(() => {
+            captionUpdates++;
+            if (pendingCaptionAudit) requestAnimationFrame(auditCaptionOnce);
+        });
+        observer.observe(container, { childList: true, subtree: true, characterData: true });
+        state.captionObserver = observer;
+        state.captionContainer = container;
+    }
+    function stopCaptionWatch(state) {
+        state?.captionObserver?.disconnect();
+        if (state) { state.captionObserver = null; state.captionContainer = null; }
     }
     function syncCaptionState(player, source = 'scan') {
         if (!player?.isConnected) return false;
         const enabled = isCaptionEnabled(player);
         const previous = player.dataset.ytlfCcEnabled === 'true';
         player.dataset.ytlfCcEnabled = enabled ? 'true' : 'false';
-        if (previous !== enabled) log('caption.toggle_state', { player: player.id || '', enabled, source });
+        const state = players.get(player);
+        if (enabled && state) startCaptionWatch(player, state);
+        else stopCaptionWatch(state);
+        if (previous !== enabled) {
+            log('caption.toggle_state', { player: player.id || '', enabled, source });
+            if (enabled && styleElement) { pendingCaptionAudit = true; requestAnimationFrame(auditCaptionOnce); }
+        }
         return enabled;
     }
     function quote(value) {
@@ -150,7 +149,7 @@
         try {
             const p = document.permissionsPolicy || document.featurePolicy;
             if (p?.allowsFeature) policy = p.allowsFeature('local-fonts');
-        } catch (_) { /* The API itself remains the authority. */ }
+        } catch (_) {  }
         return {
             api: typeof fontWindow?.queryLocalFonts === 'function', secureContext: window.isSecureContext,
             receiver: apiReceiver, receiverIsUserscriptWindow: fontWindow === window,
@@ -198,8 +197,7 @@
         base.shadowColor = validHexColor(value.shadowColor, base.shadowColor);
         base.shadowOpacity = clamp(value.shadowOpacity, 0, 100, base.shadowOpacity);
         base.shadowBlur = clamp(value.shadowBlur, 0, 20, base.shadowBlur);
-        // v7.2's `angle` rotated the TEXT. Never reinterpret it as a shadow angle.
-        // Keep the visible shadow displacement from its X/Y settings instead.
+
         if (value.schema !== 2 && ('shadowX' in value || 'shadowY' in value)) {
             const x = clamp(value.shadowX, -20, 20, 1), y = clamp(value.shadowY, -20, 20, 1);
             base.shadowDistance = rounded(Math.hypot(x, y));
@@ -234,9 +232,7 @@
     function shadowPoints(p = stylePrefs) {
         const { x, y } = shadowGeometry(p);
         const points = [{ x, y }];
-        // text-shadow has no widely supported spread parameter. Sample around
-        // the shadow, NOT the DOM box; at most 33 layers, no cloned captions.
-        // This approximates expansion; translucent overlaps can appear denser.
+
         const radius = p.shadowSpread;
         if (radius > 0) {
             const count = radius <= 4 ? 16 : 32;
@@ -259,7 +255,7 @@
         if (stylePrefs.textColorEnabled) decls.push(`color:${stylePrefs.textColor} !important`);
         const shadow = shadowCSS();
         if (shadow) decls.push(`text-shadow:${shadow} !important`);
-        // Never rotate, skew, scale, or change display/geometry of the caption.
+        
         return decls;
     }
     function refreshCaptionCSS() {
@@ -294,7 +290,7 @@
             pendingCaptionAudit = true;
             requestAnimationFrame(auditCaptionOnce);
         }
-        // Color/shadow are paint-only changes. No resize/CC toggles needed.
+        
     }
     function flushStyle(source) {
         if (styleDirty) applyStylePrefs(stylePrefs, true, source);
@@ -387,11 +383,9 @@
 `;
     const uiStyle = node('style');
     uiStyle.id = 'ytlf-ui-style';
-    uiStyle.textContent = uiCSS; // No innerHTML, eval, or Trusted Types policy.
+    uiStyle.textContent = uiCSS; 
     (document.head || document.documentElement).append(uiStyle);
 
-    // Convert style *names* to CSS descriptors. No font bytes are read.
-    // Unknown/localized axis names can need synthesis; log the mapping, not a false guarantee.
     function descriptors(face) {
         const style = norm(face.style || 'Regular').replace(/[\s_-]/g, '');
         let weight = '400';
@@ -466,7 +460,7 @@
             const previousFaces = loadedFaces;
             loadedFaces = good.map(a => a.font);
             alias = nextAlias;
-            // Only font-family, color, and text-shadow are overridden.
+            
             refreshCaptionCSS();
             for (const font of previousFaces) document.fonts.delete(font);
             selected = value;
@@ -476,7 +470,7 @@
                 failed: failed.map(a => ({ name: a.name, ...a.descriptors, error: a.error })),
                 before, after: captionSnapshot(), style: styleSummary(), verification: 'loaded local faces + computed CSS; NOT a per-glyph font proof'
             });
-            // Ask layout to measure again; do not toggle CC, seek, reload tracks, or change YouTube settings.
+            
             window.dispatchEvent(new Event('resize'));
             log('caption.layout_requested', { method: 'window.resize', note: 'YouTube response is not guaranteed' });
             pendingCaptionAudit = true;
@@ -539,8 +533,7 @@
         updatePickerStatus();
         const time = performance.now();
         let request;
-        // Keep user activation: no await/timer/message hop before this native call.
-        // Binding only fixes the receiver. The browser still controls permission.
+
         lastEnumerationStage = 'invoke';
         try {
             request = Reflect.apply(fontWindow.queryLocalFonts, fontWindow, []);
@@ -593,7 +586,7 @@
         if (picker.styleInputs) {
             for (const [key, input] of Object.entries(picker.styleInputs)) {
                 if (input.type === 'checkbox') input.checked = !!stylePrefs[key];
-                // Don't clobber a partially typed number such as "0." on input.
+                
                 else if (!(document.activeElement === input && input.type === 'number')) input.value = String(stylePrefs[key]);
             }
             picker.angleRange.value = String(stylePrefs.shadowAngle);
@@ -865,7 +858,6 @@
         if (restoreFocus && visible(old.row)) old.row.focus({ preventScroll: true });
     }
 
-    // Only intercept keyboard events inside our panel. YouTube shortcuts elsewhere are untouched.
     function pickerKey(e) {
         if (!picker || !picker.root.contains(e.target)) return;
         e.stopPropagation();
@@ -913,7 +905,7 @@
         if (!panel.querySelector('.ytp-panel-back-button') || panel.querySelector('.ytp-panel-options')) return false;
         if (children.length < 6) return false;
         if (children.some(r => familyLabels.has(norm(r.label))) && children.filter(r => r.submenu).length >= 5) return true;
-        // Localization-independent fallback after the user clicked the native Options button.
+        
         return optionTitles.has(norm(summary.title)) && children.length >= 8
             && children.filter(r => r.submenu).length >= 7
             && children.filter(r => /\d\s*[%％]/.test(r.value)).length >= 3;
@@ -931,7 +923,6 @@
                 const text = node('span', 'ytlf-entry-value', selected?.family || 'YouTube');
                 text.title = selectionName(); cell.append(text);
             } else {
-                // Keep empty icon/secondary-icon cells: they are columns, not decoration.
                 cell.setAttribute('aria-hidden', 'true');
                 const original = cells.find(c => c.classList.contains(role));
                 if (original?.hidden) cell.hidden = true;
@@ -962,7 +953,7 @@
             const reference = [...menu.children].find(n => n.matches('.ytp-menuitem') && !n.matches(OWN));
             optionCells(reference, row);
             row.addEventListener('click', e => { e.stopPropagation(); openPicker(state, panel, row); });
-            // Native keyboard navigation tracks its own items and would otherwise skip our row.
+            
             menu.addEventListener('keydown', e => {
                 const rows = [...menu.children].filter(n => n.matches('.ytp-menuitem') && visible(n));
                 const current = e.target.closest('.ytp-menuitem');
@@ -980,7 +971,6 @@
             data = { row }; optionMenus.set(menu, data);
         }
         if (data.row.parentElement !== menu) {
-            // Keep every native node and handler. The native panel already supports vertical scrolling.
             const first = [...menu.children].find(n => n.matches('.ytp-menuitem') && !n.matches(OWN));
             if (first) first.after(data.row); else menu.append(data.row);
             log('menu.injected', { player: state.player.id, title: menuSummary(panel).title,
@@ -1036,7 +1026,9 @@
     }
     function discoverPlayers() {
         discoveryQueued = false;
-        for (const [player, observer] of players) if (!player.isConnected) { observer.disconnect(); players.delete(player); }
+        for (const [player, state] of players) if (!player.isConnected) {
+            state.observer.disconnect(); stopCaptionWatch(state); players.delete(player);
+        }
         for (const [popup, state] of popups) if (!popup.isConnected) {
             if (picker?.state === state) closePicker('player_removed', false);
             state.observer.disconnect(); if (state.expectTimer) clearTimeout(state.expectTimer); popups.delete(popup);
@@ -1044,25 +1036,12 @@
         for (const player of document.querySelectorAll('.html5-video-player')) {
             if (!players.has(player)) {
                 const observer = new MutationObserver(records => {
-                    let findPopup = false;
-                    let shouldSyncCaption = false;
                     for (const r of records) {
-                        const target = r.target.nodeType === 1 ? r.target : r.target.parentElement;
-                        if (target?.closest(OWN) || target?.closest('.ytp-settings-menu')) continue;
-                        if (target?.closest('.ytp-caption-window-container')) { captionUpdates++; shouldSyncCaption = true; continue; }
-                        if (target === player || target?.closest('.ytp-subtitles-button')) shouldSyncCaption = true;
-                        if (r.addedNodes.length || r.removedNodes.length) {
-                            findPopup = true;
-                            shouldSyncCaption = true;
-                        }
+                        if (r.target.classList?.contains('ytp-subtitles-button')) { syncCaptionState(player, 'button'); return; }
                     }
-                    if (shouldSyncCaption) syncCaptionState(player, 'mutation');
-                    if (findPopup) for (const p of player.querySelectorAll('.ytp-settings-menu')) attachPopup(player, p);
-                    if (pendingCaptionAudit) requestAnimationFrame(auditCaptionOnce);
                 });
-                observer.observe(player, { childList: true, subtree: true, attributes: true,
-                    attributeFilter: ['class', 'aria-pressed', 'aria-hidden', 'hidden', 'style'] });
-                players.set(player, observer);
+                observer.observe(player, { subtree: true, attributes: true, attributeFilter: ['aria-pressed'] });
+                players.set(player, { observer, captionObserver: null, captionContainer: null });
                 syncCaptionState(player, 'attach');
                 log('player.attached', { id: player.id, classes: player.className,
                     ccEnabled: player.dataset.ytlfCcEnabled === 'true', playerVersion: player.getAttribute('data-version') });
@@ -1075,15 +1054,18 @@
         if (!discoveryQueued) { discoveryQueued = true; requestAnimationFrame(discoverPlayers); }
     }
     const discoveryObserver = new MutationObserver(() => {
-        // O(1) fast path on ordinary page mutations; don't repeatedly scan the whole document.
-        if (!players.size || [...players.keys()].some(p => !p.isConnected)) scheduleDiscovery();
+        if (discoveryQueued) return;
+        if (!players.size) { scheduleDiscovery(); return; }
+        for (const p of players.keys()) if (!p.isConnected) { scheduleDiscovery(); return; }
     });
     discoveryObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
     document.addEventListener('click', e => {
-        const subtitles = e.target.closest?.('.ytp-subtitles-button');
-        if (!subtitles) return;
-        const player = subtitles.closest('.html5-video-player');
-        if (player) setTimeout(() => syncCaptionState(player, 'click'), 0);
+        const settings = e.target.closest?.('.ytp-settings-button');
+        if (!settings) return;
+        const player = settings.closest('.html5-video-player');
+        if (player) requestAnimationFrame(() => {
+            for (const popup of player.querySelectorAll('.ytp-settings-menu')) attachPopup(player, popup);
+        });
     }, true);
     document.addEventListener('click', e => {
         const options = e.target.closest?.('.ytp-panel-options');
